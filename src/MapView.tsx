@@ -1,0 +1,286 @@
+import { useEffect, useRef } from 'react';
+import maplibregl, { type GeoJSONSource, type Map as MLMap } from 'maplibre-gl';
+import 'maplibre-gl/dist/maplibre-gl.css';
+import { TERRARIUM_URL } from './elevation/terrarium';
+import type { LngLat } from './elevation';
+import type { Hole } from './golf/golf';
+
+export interface MapViewProps {
+  holes: Hole[];
+  draft: LngLat[];
+  drawing: boolean;
+  selectedId: string | null;
+  terrain3d: boolean;
+  exaggeration: number;
+  hillshade: boolean;
+  corridorYd: number;
+  flyTo: { center: LngLat; zoom: number; key: number } | null;
+  onMapClick: (p: LngLat) => void;
+  onFinishDraft: () => void;
+  onSelect: (id: string | null) => void;
+  onMovePoint: (holeId: string, index: number, p: LngLat, done: boolean) => void;
+  onView: (center: LngLat, zoom: number) => void;
+  initialView: { center: LngLat; zoom: number };
+}
+
+const EMPTY: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] };
+
+function holesToGeo(holes: Hole[], draft: LngLat[], selectedId: string | null) {
+  const lines: GeoJSON.Feature[] = [];
+  const pts: GeoJSON.Feature[] = [];
+  for (const h of holes) {
+    if (h.points.length < 2) continue;
+    const sel = h.id === selectedId;
+    lines.push({
+      type: 'Feature',
+      properties: { id: h.id, sel },
+      geometry: { type: 'LineString', coordinates: h.points },
+    });
+    h.points.forEach((p, i) => {
+      const kind = i === 0 ? 'tee' : i === h.points.length - 1 ? 'green' : 'turn';
+      pts.push({
+        type: 'Feature',
+        properties: { id: h.id, index: i, kind, sel, label: i === 0 ? String(h.number) : '' },
+        geometry: { type: 'Point', coordinates: p },
+      });
+    });
+  }
+  const draftFc: GeoJSON.FeatureCollection = {
+    type: 'FeatureCollection',
+    features: [
+      ...(draft.length > 1
+        ? [{ type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: draft } } as GeoJSON.Feature]
+        : []),
+      ...draft.map((p) => ({ type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: p } }) as GeoJSON.Feature),
+    ],
+  };
+  return {
+    lines: { type: 'FeatureCollection', features: lines } as GeoJSON.FeatureCollection,
+    pts: { type: 'FeatureCollection', features: pts } as GeoJSON.FeatureCollection,
+    draft: draftFc,
+  };
+}
+
+/** line-width expression that keeps a constant width in meters on the ground. */
+function metersWidth(widthM: number, lat: number) {
+  const mpp0 = 156543.03 * Math.cos((lat * Math.PI) / 180);
+  return ['interpolate', ['exponential', 2], ['zoom'], 0, widthM / mpp0, 24, (widthM / mpp0) * 2 ** 24];
+}
+
+export default function MapView(props: MapViewProps) {
+  const el = useRef<HTMLDivElement>(null);
+  const mapRef = useRef<MLMap | null>(null);
+  const loaded = useRef(false);
+  const labels = useRef<maplibregl.Marker[]>([]);
+  const live = useRef(props);
+  live.current = props;
+
+  useEffect(() => {
+    const map = new maplibregl.Map({
+      container: el.current!,
+      center: props.initialView.center,
+      zoom: props.initialView.zoom,
+      maxPitch: 80,
+      doubleClickZoom: false,
+      style: {
+        version: 8,
+        sources: {
+          sat: {
+            type: 'raster',
+            tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'],
+            tileSize: 256,
+            maxzoom: 19,
+            attribution: 'Imagery © Esri, Maxar, Earthstar Geographics',
+          },
+          dem: {
+            type: 'raster-dem',
+            tiles: [TERRARIUM_URL],
+            encoding: 'terrarium',
+            tileSize: 256,
+            maxzoom: 15,
+            attribution: 'Terrain: AWS Terrain Tiles / USGS 3DEP, SRTM',
+          },
+          demShade: {
+            type: 'raster-dem',
+            tiles: [TERRARIUM_URL],
+            encoding: 'terrarium',
+            tileSize: 256,
+            maxzoom: 15,
+          },
+        },
+        layers: [
+          { id: 'sat', type: 'raster', source: 'sat' },
+          {
+            id: 'hillshade',
+            type: 'hillshade',
+            source: 'demShade',
+            layout: { visibility: 'none' },
+            paint: { 'hillshade-exaggeration': 0.6, 'hillshade-shadow-color': '#1a2a1a' },
+          },
+        ],
+      },
+    });
+    map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
+    map.addControl(new maplibregl.ScaleControl({ unit: 'imperial' }), 'bottom-right');
+    mapRef.current = map;
+
+    map.on('load', () => {
+      map.addSource('lines', { type: 'geojson', data: EMPTY });
+      map.addSource('pts', { type: 'geojson', data: EMPTY });
+      map.addSource('draft', { type: 'geojson', data: EMPTY });
+      map.addLayer({
+        id: 'corridor',
+        type: 'line',
+        source: 'lines',
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: {
+          'line-color': ['case', ['get', 'sel'], '#9be37a', '#7cc4ff'],
+          'line-opacity': 0.22,
+          'line-width': metersWidth(props.corridorYd * 0.9144, props.initialView.center[1]) as never,
+        },
+      });
+      map.addLayer({
+        id: 'hole-lines',
+        type: 'line',
+        source: 'lines',
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: { 'line-color': ['case', ['get', 'sel'], '#ffe066', '#ffffff'], 'line-width': 3 },
+      });
+      map.addLayer({
+        id: 'draft-line',
+        type: 'line',
+        source: 'draft',
+        filter: ['==', ['geometry-type'], 'LineString'],
+        paint: { 'line-color': '#ffb703', 'line-width': 3, 'line-dasharray': [2, 1] },
+      });
+      map.addLayer({
+        id: 'draft-pts',
+        type: 'circle',
+        source: 'draft',
+        filter: ['==', ['geometry-type'], 'Point'],
+        paint: { 'circle-radius': 6, 'circle-color': '#ffb703', 'circle-stroke-color': '#000', 'circle-stroke-width': 1 },
+      });
+      map.addLayer({
+        id: 'hole-points',
+        type: 'circle',
+        source: 'pts',
+        paint: {
+          'circle-radius': ['match', ['get', 'kind'], 'turn', 5, 8],
+          'circle-color': ['match', ['get', 'kind'], 'tee', '#1d4ed8', 'green', '#16a34a', '#f8fafc'],
+          'circle-stroke-color': ['case', ['get', 'sel'], '#ffe066', '#000'],
+          'circle-stroke-width': 2,
+        },
+      });
+      loaded.current = true;
+      sync();
+      applyTerrain();
+    });
+
+    // Dragging tee / turn / green points to edit a routing.
+    let drag: { id: string; index: number } | null = null;
+    map.on('mousedown', 'hole-points', (e) => {
+      if (live.current.drawing) return;
+      const f = e.features?.[0];
+      if (!f) return;
+      e.preventDefault();
+      drag = { id: f.properties!.id, index: Number(f.properties!.index) };
+      map.getCanvas().style.cursor = 'grabbing';
+    });
+    map.on('mousemove', (e) => {
+      if (!drag) return;
+      live.current.onMovePoint(drag.id, drag.index, [e.lngLat.lng, e.lngLat.lat], false);
+    });
+    map.on('mouseup', (e) => {
+      if (!drag) return;
+      live.current.onMovePoint(drag.id, drag.index, [e.lngLat.lng, e.lngLat.lat], true);
+      drag = null;
+      map.getCanvas().style.cursor = '';
+    });
+    map.on('mouseenter', 'hole-points', () => {
+      if (!live.current.drawing) map.getCanvas().style.cursor = 'grab';
+    });
+    map.on('mouseleave', 'hole-points', () => {
+      if (!drag) map.getCanvas().style.cursor = live.current.drawing ? 'crosshair' : '';
+    });
+
+    map.on('click', (e) => {
+      const p = live.current;
+      if (p.drawing) {
+        p.onMapClick([e.lngLat.lng, e.lngLat.lat]);
+        return;
+      }
+      const hit = map.queryRenderedFeatures(e.point, { layers: ['hole-lines', 'hole-points', 'corridor'] });
+      p.onSelect(hit[0]?.properties?.id ?? null);
+    });
+    map.on('dblclick', (e) => {
+      if (live.current.drawing) {
+        e.preventDefault();
+        live.current.onFinishDraft();
+      }
+    });
+    map.on('moveend', () => {
+      const c = map.getCenter();
+      live.current.onView([c.lng, c.lat], map.getZoom());
+      if (loaded.current) {
+        map.setPaintProperty('corridor', 'line-width', metersWidth(live.current.corridorYd * 0.9144, c.lat) as never);
+      }
+    });
+
+    return () => map.remove();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  function sync() {
+    const map = mapRef.current;
+    if (!map || !loaded.current) return;
+    const g = holesToGeo(live.current.holes, live.current.draft, live.current.selectedId);
+    (map.getSource('lines') as GeoJSONSource).setData(g.lines);
+    (map.getSource('pts') as GeoJSONSource).setData(g.pts);
+    (map.getSource('draft') as GeoJSONSource).setData(g.draft);
+    // Hole numbers as HTML markers (no font server needed).
+    labels.current.forEach((m) => m.remove());
+    labels.current = live.current.holes
+      .filter((h) => h.points.length > 1)
+      .map((h) => {
+        const d = document.createElement('div');
+        d.className = 'hole-label' + (h.id === live.current.selectedId ? ' sel' : '');
+        d.textContent = String(h.number);
+        return new maplibregl.Marker({ element: d, offset: [0, -20] }).setLngLat(h.points[0]).addTo(map);
+      });
+  }
+
+  function applyTerrain() {
+    const map = mapRef.current;
+    if (!map || !loaded.current) return;
+    const p = live.current;
+    if (p.terrain3d) {
+      map.setTerrain({ source: 'dem', exaggeration: p.exaggeration });
+      if (map.getPitch() < 30) map.easeTo({ pitch: 60, duration: 800 });
+    } else {
+      map.setTerrain(null);
+      map.easeTo({ pitch: 0, duration: 600 });
+    }
+    map.setLayoutProperty('hillshade', 'visibility', p.hillshade ? 'visible' : 'none');
+  }
+
+  useEffect(sync, [props.holes, props.draft, props.selectedId]);
+  useEffect(applyTerrain, [props.terrain3d, props.exaggeration, props.hillshade]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !loaded.current) return;
+    map.setPaintProperty('corridor', 'line-width', metersWidth(props.corridorYd * 0.9144, map.getCenter().lat) as never);
+  }, [props.corridorYd]);
+
+  useEffect(() => {
+    if (mapRef.current) mapRef.current.getCanvas().style.cursor = props.drawing ? 'crosshair' : '';
+  }, [props.drawing]);
+
+  useEffect(() => {
+    if (props.flyTo && mapRef.current) {
+      mapRef.current.flyTo({ center: props.flyTo.center, zoom: props.flyTo.zoom, duration: 1800 });
+    }
+  }, [props.flyTo]);
+
+  return <div ref={el} className="map" />;
+}

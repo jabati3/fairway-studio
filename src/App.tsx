@@ -1,0 +1,326 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import MapView from './MapView';
+import Profile from './Profile';
+import { getProvider, providers, type LngLat } from './elevation';
+import { buildProfile, holeStats, type Hole, type TeeSet } from './golf/golf';
+
+const STORE = 'fairway-studio:v1';
+
+interface Saved {
+  name: string;
+  holes: Hole[];
+  providerId: string;
+  teeSet: TeeSet;
+  corridorYd: number;
+  view: { center: LngLat; zoom: number };
+}
+
+function load(): Saved {
+  const fallback: Saved = {
+    name: 'Untitled course',
+    holes: [],
+    providerId: 'usgs-3dep',
+    teeSet: 'men',
+    corridorYd: 60,
+    view: { center: [-98.5, 39.5], zoom: 4 },
+  };
+  try {
+    const raw = localStorage.getItem(STORE);
+    return raw ? { ...fallback, ...JSON.parse(raw) } : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+const uid = () => Math.random().toString(36).slice(2, 10);
+
+export default function App() {
+  const initial = useMemo(load, []);
+  const [name, setName] = useState(initial.name);
+  const [holes, setHoles] = useState<Hole[]>(initial.holes);
+  const [providerId, setProviderId] = useState(initial.providerId);
+  const [teeSet, setTeeSet] = useState<TeeSet>(initial.teeSet);
+  const [corridorYd, setCorridorYd] = useState(initial.corridorYd);
+  const [view, setView] = useState(initial.view);
+  const [drawing, setDrawing] = useState(false);
+  const [draft, setDraft] = useState<LngLat[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [terrain3d, setTerrain3d] = useState(false);
+  const [exaggeration, setExaggeration] = useState(1.5);
+  const [hillshade, setHillshade] = useState(false);
+  const [flyTo, setFlyTo] = useState<{ center: LngLat; zoom: number; key: number } | null>(null);
+  const [query, setQuery] = useState('');
+  const [searchMsg, setSearchMsg] = useState('');
+  const fileRef = useRef<HTMLInputElement>(null);
+  const provider = getProvider(providerId);
+
+  useEffect(() => {
+    try {
+      const data: Saved = { name, holes, providerId, teeSet, corridorYd, view };
+      localStorage.setItem(STORE, JSON.stringify(data));
+    } catch { /* storage unavailable: the course still works, just isn't remembered */ }
+  }, [name, holes, providerId, teeSet, corridorYd, view]);
+
+  const refreshProfile = useCallback(
+    async (id: string, points: LngLat[]) => {
+      try {
+        const profile = await buildProfile(points, provider);
+        setHoles((hs) => hs.map((h) => (h.id === id && JSON.stringify(h.points) === JSON.stringify(points) ? { ...h, profile, profileSource: provider.id } : h)));
+      } catch { /* leave profile empty; UI shows loading state */ }
+    },
+    [provider],
+  );
+
+  // Fetch profiles for holes that lack one or were measured with another source.
+  useEffect(() => {
+    holes.forEach((h) => {
+      if (h.points.length > 1 && (!h.profile || h.profileSource !== provider.id)) refreshProfile(h.id, h.points);
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [providerId]);
+
+  function finishDraft() {
+    const pts = draft.filter((p, i) => i === 0 || p[0] !== draft[i - 1][0] || p[1] !== draft[i - 1][1]);
+    if (pts.length >= 2) {
+      const h: Hole = { id: uid(), number: holes.length + 1, points: pts };
+      setHoles((hs) => [...hs, h]);
+      setSelectedId(h.id);
+      refreshProfile(h.id, pts);
+    }
+    setDraft([]);
+    setDrawing(false);
+  }
+
+  function cancelDraft() {
+    setDraft([]);
+    setDrawing(false);
+  }
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!drawing) return;
+      if (e.key === 'Enter') finishDraft();
+      if (e.key === 'Escape') cancelDraft();
+      if (e.key === 'Backspace') setDraft((d) => d.slice(0, -1));
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
+  function movePoint(holeId: string, index: number, p: LngLat, done: boolean) {
+    setHoles((hs) =>
+      hs.map((h) =>
+        h.id === holeId
+          ? { ...h, points: h.points.map((q, i) => (i === index ? p : q)), profile: done ? undefined : h.profile }
+          : h,
+      ),
+    );
+    if (done) {
+      const h = holes.find((x) => x.id === holeId);
+      if (h) refreshProfile(holeId, h.points.map((q, i) => (i === index ? p : q)));
+    }
+  }
+
+  function deleteHole(id: string) {
+    setHoles((hs) => hs.filter((h) => h.id !== id).map((h, i) => ({ ...h, number: i + 1 })));
+    if (selectedId === id) setSelectedId(null);
+  }
+
+  function moveHole(id: string, dir: -1 | 1) {
+    setHoles((hs) => {
+      const i = hs.findIndex((h) => h.id === id);
+      const j = i + dir;
+      if (j < 0 || j >= hs.length) return hs;
+      const next = [...hs];
+      [next[i], next[j]] = [next[j], next[i]];
+      return next.map((h, k) => ({ ...h, number: k + 1 }));
+    });
+  }
+
+  async function search(e: React.FormEvent) {
+    e.preventDefault();
+    const q = query.trim();
+    if (!q) return;
+    const coord = q.match(/^\s*(-?\d+(\.\d+)?)\s*,\s*(-?\d+(\.\d+)?)\s*$/);
+    if (coord) {
+      setFlyTo({ center: [Number(coord[3]), Number(coord[1])], zoom: 16, key: Date.now() });
+      return;
+    }
+    setSearchMsg('Searching…');
+    try {
+      const r = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(q)}`);
+      const j = await r.json();
+      if (j[0]) {
+        setFlyTo({ center: [Number(j[0].lon), Number(j[0].lat)], zoom: 16, key: Date.now() });
+        setSearchMsg('');
+      } else setSearchMsg('No match. Try "lat, lng".');
+    } catch {
+      setSearchMsg('Search failed. Try "lat, lng".');
+    }
+  }
+
+  function exportJson() {
+    const blob = new Blob([JSON.stringify({ name, holes, teeSet, corridorYd, view }, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `${name.replace(/[^\w-]+/g, '_') || 'course'}.json`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  }
+
+  function importJson(f: File) {
+    f.text().then((t) => {
+      try {
+        const d = JSON.parse(t);
+        setName(d.name ?? 'Imported course');
+        setHoles((d.holes ?? []).map((h: Hole) => ({ ...h, profile: undefined })));
+        if (d.view) setFlyTo({ ...d.view, key: Date.now() });
+        setTimeout(() => (d.holes ?? []).forEach((h: Hole) => refreshProfile(h.id, h.points)));
+      } catch {
+        alert('That file is not a Fairway Studio course.');
+      }
+    });
+  }
+
+  const stats = holes.map((h) => holeStats(h, teeSet));
+  const total = stats.reduce((a, s) => ({ yards: a.yards + s.yards, par: a.par + s.par }), { yards: 0, par: 0 });
+  const draftYd = draft.length > 1 ? holeStats({ id: '', number: 0, points: draft }, teeSet).yards : 0;
+
+  return (
+    <div className="app">
+      <aside className="panel">
+        <header>
+          <h1>Fairway Studio</h1>
+          <input className="name" value={name} onChange={(e) => setName(e.target.value)} aria-label="Course name" />
+        </header>
+
+        <form onSubmit={search} className="row">
+          <input placeholder="Find a site or lat, lng" value={query} onChange={(e) => setQuery(e.target.value)} />
+          <button type="submit">Go</button>
+        </form>
+        {searchMsg && <p className="muted small">{searchMsg}</p>}
+
+        <section>
+          {!drawing ? (
+            <button className="primary wide" onClick={() => { setDrawing(true); setSelectedId(null); }}>
+              + Route hole {holes.length + 1}
+            </button>
+          ) : (
+            <div className="drawbox">
+              <p>
+                Click the <b>tee</b>, then any <b>turning points</b>, then the <b>green</b>. Double-click or press
+                Enter to finish. Backspace undoes a point, Esc cancels.
+              </p>
+              <p className="big">{Math.round(draftYd)} yd</p>
+              <div className="row">
+                <button className="primary" onClick={finishDraft} disabled={draft.length < 2}>Finish</button>
+                <button onClick={() => setDraft((d) => d.slice(0, -1))} disabled={!draft.length}>Undo</button>
+                <button onClick={cancelDraft}>Cancel</button>
+              </div>
+            </div>
+          )}
+        </section>
+
+        <section className="totals">
+          <div><span>{holes.length}</span>holes</div>
+          <div><span>{Math.round(total.yards).toLocaleString()}</span>yards</div>
+          <div><span>{total.par || '–'}</span>par</div>
+        </section>
+
+        <ol className="holes">
+          {holes.map((h, i) => {
+            const s = stats[i];
+            const sel = h.id === selectedId;
+            return (
+              <li key={h.id} className={sel ? 'sel' : ''} onClick={() => setSelectedId(h.id)}>
+                <div className="hrow">
+                  <strong>#{h.number}</strong>
+                  <span>Par {s.par}</span>
+                  <span>{Math.round(s.yards)} yd</span>
+                  <span className="muted">
+                    {s.elevChangeFt == null ? '…' : `${s.elevChangeFt >= 0 ? '+' : ''}${Math.round(s.elevChangeFt)}′`}
+                  </span>
+                </div>
+                {sel && (
+                  <div className="detail">
+                    <p className="small">
+                      Plays like <b>{Math.round(s.playsLikeYd)} yd</b>
+                      {s.segments.length > 1 && <> · legs {s.segments.map((x) => Math.round(x)).join(' / ')} yd</>}
+                    </p>
+                    <Profile hole={h} />
+                    <p className="small muted">Drag the tee, turning points or green on the map to adjust.</p>
+                    <div className="row">
+                      <button onClick={(e) => { e.stopPropagation(); moveHole(h.id, -1); }}>↑</button>
+                      <button onClick={(e) => { e.stopPropagation(); moveHole(h.id, 1); }}>↓</button>
+                      <button className="danger" onClick={(e) => { e.stopPropagation(); deleteHole(h.id); }}>Delete</button>
+                    </div>
+                  </div>
+                )}
+              </li>
+            );
+          })}
+        </ol>
+
+        <details open>
+          <summary>View &amp; terrain</summary>
+          <label className="check"><input type="checkbox" checked={terrain3d} onChange={(e) => setTerrain3d(e.target.checked)} /> 3D terrain</label>
+          {terrain3d && (
+            <label>Vertical exaggeration {exaggeration.toFixed(1)}×
+              <input type="range" min={1} max={4} step={0.1} value={exaggeration} onChange={(e) => setExaggeration(Number(e.target.value))} />
+            </label>
+          )}
+          <label className="check"><input type="checkbox" checked={hillshade} onChange={(e) => setHillshade(e.target.checked)} /> Hillshade</label>
+          <label>Corridor width {corridorYd} yd
+            <input type="range" min={30} max={120} step={5} value={corridorYd} onChange={(e) => setCorridorYd(Number(e.target.value))} />
+          </label>
+          <label>Par guidelines
+            <select value={teeSet} onChange={(e) => setTeeSet(e.target.value as TeeSet)}>
+              <option value="men">USGA men's yardages</option>
+              <option value="women">USGA women's yardages</option>
+            </select>
+          </label>
+        </details>
+
+        <details>
+          <summary>Elevation source</summary>
+          <select value={providerId} onChange={(e) => setProviderId(e.target.value)}>
+            {providers.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>
+          <p className="small muted">{provider.description}</p>
+          <p className="small muted">Outside the US, gaps fall back to the worldwide terrain tiles automatically.</p>
+        </details>
+
+        <details>
+          <summary>Save / load</summary>
+          <p className="small muted">Your course saves in this browser automatically. Export to keep a copy.</p>
+          <div className="row">
+            <button onClick={exportJson}>Export</button>
+            <button onClick={() => fileRef.current?.click()}>Import</button>
+            <button className="danger" onClick={() => { if (confirm('Clear all holes?')) { setHoles([]); setSelectedId(null); } }}>Clear</button>
+          </div>
+          <input ref={fileRef} type="file" accept="application/json" hidden onChange={(e) => e.target.files?.[0] && importJson(e.target.files[0])} />
+        </details>
+      </aside>
+
+      <main>
+        <MapView
+          holes={holes}
+          draft={draft}
+          drawing={drawing}
+          selectedId={selectedId}
+          terrain3d={terrain3d}
+          exaggeration={exaggeration}
+          hillshade={hillshade}
+          corridorYd={corridorYd}
+          flyTo={flyTo}
+          initialView={initial.view}
+          onMapClick={(p) => setDraft((d) => [...d, p])}
+          onFinishDraft={finishDraft}
+          onSelect={setSelectedId}
+          onMovePoint={movePoint}
+          onView={(center, zoom) => setView({ center, zoom })}
+        />
+      </main>
+    </div>
+  );
+}
