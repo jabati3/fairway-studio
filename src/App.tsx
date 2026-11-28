@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import MapView from './MapView';
+import MapView, { type TerrainOverlay } from './MapView';
+import { contourLines, fetchUsgsDem, sampleDem, slopeAt, slopeImage, SLOPE_CLASSES, type Dem } from './terrain/dem';
 import Profile from './Profile';
 import { getProvider, providers, type LngLat } from './elevation';
 import { crossCheck, crossCheckSources, siteGrid, type CrossCheckReport } from './elevation/crosscheck';
@@ -43,6 +44,35 @@ export default function App() {
   const [teeSet, setTeeSet] = useState<TeeSet>(initial.teeSet);
   const [corridorYd, setCorridorYd] = useState(initial.corridorYd);
   const [view, setView] = useState(initial.view);
+  const [bounds, setBounds] = useState<[LngLat, LngLat] | null>(null);
+  const [dem, setDem] = useState<Dem | null>(null);
+  const [demBusy, setDemBusy] = useState(false);
+  const [demError, setDemError] = useState('');
+  const [intervalFt, setIntervalFt] = useState(1);
+  const [overlay, setOverlay] = useState<TerrainOverlay>({
+    contours: null, slope: null, showContours: true, showSlope: false, slopeOpacity: 0.6,
+  });
+  const [hover, setHover] = useState<LngLat | null>(null);
+
+  async function loadTerrain() {
+    if (!bounds) return;
+    setDemBusy(true);
+    setDemError('');
+    try {
+      const d = await fetchUsgsDem(bounds[0], bounds[1], 1);
+      setDem(d);
+      setOverlay((o) => ({ ...o, contours: contourLines(d, intervalFt), slope: slopeImage(d) }));
+    } catch (e) {
+      setDemError(e instanceof Error ? e.message : 'Could not load LiDAR here.');
+    } finally {
+      setDemBusy(false);
+    }
+  }
+
+  function changeInterval(ft: number) {
+    setIntervalFt(ft);
+    if (dem) setOverlay((o) => ({ ...o, contours: contourLines(dem, ft) }));
+  }
   const [drawing, setDrawing] = useState(false);
   const [draft, setDraft] = useState<LngLat[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -271,6 +301,48 @@ export default function App() {
         </ol>
 
         <details open>
+          <summary>Terrain analysis (1 m LiDAR)</summary>
+          <p className="small muted">Loads USGS bare-earth LiDAR for the area on screen, then draws contours and a slope map.</p>
+          <button className="wide" onClick={loadTerrain} disabled={demBusy || !bounds || view.zoom < 14}>
+            {demBusy ? 'Loading LiDAR…' : dem ? 'Reload for this view' : 'Load LiDAR for this view'}
+          </button>
+          {view.zoom < 14 && <p className="small muted">Zoom in closer first (one or two holes on screen works best).</p>}
+          {demError && <p className="small" style={{ color: 'var(--danger)' }}>{demError}</p>}
+          {dem && (
+            <>
+              <p className="small muted">
+                {dem.width}×{dem.height} grid, {dem.cellM.toFixed(1)} m cells, {dem.source}.
+              </p>
+              <label className="check">
+                <input type="checkbox" checked={overlay.showContours} onChange={(e) => setOverlay((o) => ({ ...o, showContours: e.target.checked }))} /> Contours
+                <select value={intervalFt} onChange={(e) => changeInterval(Number(e.target.value))} style={{ width: 'auto', marginTop: 0 }}>
+                  <option value={0.5}>6 in</option>
+                  <option value={1}>1 ft</option>
+                  <option value={2}>2 ft</option>
+                  <option value={5}>5 ft</option>
+                </select>
+              </label>
+              <label className="check">
+                <input type="checkbox" checked={overlay.showSlope} onChange={(e) => setOverlay((o) => ({ ...o, showSlope: e.target.checked }))} /> Slope map
+              </label>
+              {overlay.showSlope && (
+                <>
+                  <div className="legend">
+                    {SLOPE_CLASSES.map((c) => (
+                      <span key={c.label}><i style={{ background: `rgb(${c.color.join(',')})` }} />{c.label}</span>
+                    ))}
+                  </div>
+                  <p className="small muted">Cupping areas generally need under 3% (2% or less at fast green speeds).</p>
+                  <label>Opacity
+                    <input type="range" min={0.2} max={1} step={0.05} value={overlay.slopeOpacity} onChange={(e) => setOverlay((o) => ({ ...o, slopeOpacity: Number(e.target.value) }))} />
+                  </label>
+                </>
+              )}
+            </>
+          )}
+        </details>
+
+        <details>
           <summary>View &amp; terrain</summary>
           <label className="check"><input type="checkbox" checked={terrain3d} onChange={(e) => setTerrain3d(e.target.checked)} /> 3D terrain</label>
           {terrain3d && (
@@ -317,6 +389,11 @@ export default function App() {
       </aside>
 
       <main>
+        {dem && hover && Number.isFinite(sampleDem(dem, hover)) && (
+          <div className="readout">
+            {(sampleDem(dem, hover) * 3.28084).toFixed(1)} ft · slope {slopeAt(dem, hover).toFixed(1)}%
+          </div>
+        )}
         <MapView
           holes={holes}
           draft={draft}
@@ -332,7 +409,9 @@ export default function App() {
           onFinishDraft={finishDraft}
           onSelect={setSelectedId}
           onMovePoint={movePoint}
-          onView={(center, zoom) => setView({ center, zoom })}
+          onView={(center, zoom, b) => { setView({ center, zoom }); setBounds(b); }}
+          onHover={setHover}
+          overlay={overlay}
         />
       </main>
     </div>

@@ -99,3 +99,11 @@ details select { width: 100%; margin-top: 8px; }
 .site-report th, .site-report td { text-align: left; padding: 4px 3px; border-bottom: 1px solid var(--border); }
 .site-report th:not(:first-child), .site-report td:not(:first-child) { text-align: right; }
 .site-report tr.best td { font-weight: 700; color: var(--accent); }
+
+.legend { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 12px; margin: 6px 0; }
+.legend span { display: inline-flex; align-items: center; gap: 4px; }
+.legend i { width: 12px; height: 12px; border-radius: 2px; display: inline-block; }
+.readout {
+  position: absolute; z-index: 2; left: 12px; top: 12px; padding: 6px 10px; border-radius: 8px;
+  background: rgba(0, 0, 0, 0.72); color: #fff; font-size: 13px; font-variant-numeric: tabular-nums; pointer-events: none;
+}

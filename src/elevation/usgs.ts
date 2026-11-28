@@ -1,35 +1,46 @@
-import type { ElevationProvider } from './types';
+import type { ElevationProvider, LngLat } from './types';
 
 /**
- * USGS Elevation Point Query Service. Free, no key, US only.
- * Returns the best available 3DEP value at each point, usually 1 m LiDAR
- * (about 10 cm vertical accuracy where QL2 LiDAR has been flown).
- * It answers one point per request, so keep sample counts modest.
+ * USGS 3DEP elevation (The National Map ImageServer). Free, no key, US only.
+ * Returns the best available 3DEP layer at each point, usually 1 m bare-earth
+ * LiDAR (about 10 cm vertical accuracy where QL2 LiDAR has been flown).
+ * getSamples takes many points per request (~2 s for 100 points).
  */
-const URL = 'https://epqs.nationalmap.gov/v1/json';
-const BATCH = 6;
+export const USGS_IMAGE_SERVER =
+  'https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer';
+const BATCH = 250;
 
-async function one(lng: number, lat: number): Promise<number> {
-  const q = `${URL}?x=${lng}&y=${lat}&wkid=4326&units=Meters&includeDate=false`;
-  const r = await fetch(q);
-  if (!r.ok) return NaN;
+async function batch(points: LngLat[]): Promise<number[]> {
+  const body = new URLSearchParams({
+    geometry: JSON.stringify({
+      points: points.map(([x, y]) => [Number(x.toFixed(7)), Number(y.toFixed(7))]),
+      spatialReference: { wkid: 4326 },
+    }),
+    geometryType: 'esriGeometryMultipoint',
+    returnFirstValueOnly: 'true',
+    interpolation: 'RSP_BilinearInterpolation',
+    f: 'json',
+  });
+  const r = await fetch(`${USGS_IMAGE_SERVER}/getSamples`, { method: 'POST', body });
+  if (!r.ok) return points.map(() => NaN);
   const j = await r.json();
-  const v = Number(j?.value);
-  return Number.isFinite(v) && v > -1000 ? v : NaN;
+  const out = points.map(() => NaN);
+  for (const s of j?.samples ?? []) {
+    const v = Number(s.value);
+    if (Number.isInteger(s.locationId) && Number.isFinite(v) && v > -1000) out[s.locationId] = v;
+  }
+  return out;
 }
 
 export const usgsProvider: ElevationProvider = {
   id: 'usgs-3dep',
   name: 'USGS 3DEP LiDAR (free, US only)',
-  description:
-    'Free, no key, US only. Usually 1 m LiDAR with ~10 cm vertical accuracy. Slower: one request per point.',
+  description: 'Free, no key, US only. Usually 1 m bare-earth LiDAR with ~10 cm vertical accuracy.',
   verticalAccuracyM: 0.1,
   async getElevations(points) {
-    const out: number[] = [];
-    for (let i = 0; i < points.length; i += BATCH) {
-      const chunk = points.slice(i, i + BATCH);
-      out.push(...(await Promise.all(chunk.map(([x, y]) => one(x, y).catch(() => NaN)))));
-    }
-    return out;
+    const chunks: LngLat[][] = [];
+    for (let i = 0; i < points.length; i += BATCH) chunks.push(points.slice(i, i + BATCH));
+    const res = await Promise.all(chunks.map((c) => batch(c).catch(() => c.map(() => NaN))));
+    return res.flat();
   },
 };

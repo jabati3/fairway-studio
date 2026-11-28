@@ -4,6 +4,8 @@ import { terrariumProvider } from './terrarium';
 import { openMeteoProvider } from './openmeteo';
 import { pickReading, summarize, type SourceSummary } from './pick';
 
+const SOURCE_TIMEOUT_MS = 8000;
+
 /** Free sources, most trusted first. */
 export const crossCheckSources: ElevationProvider[] = [usgsProvider, terrariumProvider, openMeteoProvider];
 
@@ -18,8 +20,12 @@ export interface CrossCheckReport {
 }
 
 export async function crossCheck(points: LngLat[]): Promise<CrossCheckReport> {
+  const none = () => points.map(() => NaN);
+  // A slow or rate-limited source must not hold up the others.
+  const withTimeout = (p: Promise<number[]>) =>
+    Promise.race([p, new Promise<number[]>((res) => setTimeout(() => res(none()), SOURCE_TIMEOUT_MS))]);
   const all = await Promise.all(
-    crossCheckSources.map((s) => s.getElevations(points).catch(() => points.map(() => NaN))),
+    crossCheckSources.map((s) => withTimeout(s.getElevations(points)).catch(none)),
   );
   const usedCounts: Record<string, number> = {};
   let overruled = 0;

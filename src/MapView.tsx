@@ -1,6 +1,11 @@
 import { useEffect, useRef } from 'react';
-import maplibregl, { type GeoJSONSource, type Map as MLMap } from 'maplibre-gl';
+import * as maplibregl from 'maplibre-gl';
+import type * as GeoJSON from 'geojson';
+import type { GeoJSONSource, Map as MLMap } from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
+// MapLibre 6 loads its worker relative to its own file; once bundled, point it at Vite's copy.
+import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
+maplibregl.setWorkerUrl(workerUrl);
 import { TERRARIUM_URL } from './elevation/terrarium';
 import type { LngLat } from './elevation';
 import type { Hole } from './golf/golf';
@@ -19,8 +24,18 @@ export interface MapViewProps {
   onFinishDraft: () => void;
   onSelect: (id: string | null) => void;
   onMovePoint: (holeId: string, index: number, p: LngLat, done: boolean) => void;
-  onView: (center: LngLat, zoom: number) => void;
+  onView: (center: LngLat, zoom: number, bounds: [LngLat, LngLat]) => void;
+  onHover: (p: LngLat | null) => void;
+  overlay: TerrainOverlay;
   initialView: { center: LngLat; zoom: number };
+}
+
+export interface TerrainOverlay {
+  contours: GeoJSON.FeatureCollection | null;
+  slope: { url: string; coordinates: [LngLat, LngLat, LngLat, LngLat] } | null;
+  showContours: boolean;
+  showSlope: boolean;
+  slopeOpacity: number;
 }
 
 const EMPTY: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] };
@@ -125,6 +140,17 @@ export default function MapView(props: MapViewProps) {
     mapRef.current = map;
 
     map.on('load', () => {
+      map.addSource('contours', { type: 'geojson', data: EMPTY });
+      map.addLayer({
+        id: 'contours',
+        type: 'line',
+        source: 'contours',
+        paint: {
+          'line-color': ['case', ['get', 'major'], '#fff7d6', '#ffe9a8'],
+          'line-width': ['case', ['get', 'major'], 1.6, 0.7],
+          'line-opacity': ['case', ['get', 'major'], 0.95, 0.7],
+        },
+      });
       map.addSource('lines', { type: 'geojson', data: EMPTY });
       map.addSource('pts', { type: 'geojson', data: EMPTY });
       map.addSource('draft', { type: 'geojson', data: EMPTY });
@@ -173,6 +199,7 @@ export default function MapView(props: MapViewProps) {
       });
       loaded.current = true;
       sync();
+      applyOverlay();
       applyTerrain();
     });
 
@@ -187,9 +214,11 @@ export default function MapView(props: MapViewProps) {
       map.getCanvas().style.cursor = 'grabbing';
     });
     map.on('mousemove', (e) => {
+      live.current.onHover([e.lngLat.lng, e.lngLat.lat]);
       if (!drag) return;
       live.current.onMovePoint(drag.id, drag.index, [e.lngLat.lng, e.lngLat.lat], false);
     });
+    map.on('mouseout', () => live.current.onHover(null));
     map.on('mouseup', (e) => {
       if (!drag) return;
       live.current.onMovePoint(drag.id, drag.index, [e.lngLat.lng, e.lngLat.lat], true);
@@ -220,7 +249,11 @@ export default function MapView(props: MapViewProps) {
     });
     map.on('moveend', () => {
       const c = map.getCenter();
-      live.current.onView([c.lng, c.lat], map.getZoom());
+      const b = map.getBounds();
+      live.current.onView([c.lng, c.lat], map.getZoom(), [
+        [b.getWest(), b.getSouth()],
+        [b.getEast(), b.getNorth()],
+      ]);
       if (loaded.current) {
         map.setPaintProperty('corridor', 'line-width', metersWidth(live.current.corridorYd * 0.9144, c.lat) as never);
       }
@@ -265,6 +298,23 @@ export default function MapView(props: MapViewProps) {
 
   useEffect(sync, [props.holes, props.draft, props.selectedId]);
   useEffect(applyTerrain, [props.terrain3d, props.exaggeration, props.hillshade]);
+
+  function applyOverlay() {
+    const map = mapRef.current;
+    if (!map || !loaded.current) return;
+    const o = live.current.overlay;
+    (map.getSource('contours') as GeoJSONSource).setData(o.showContours && o.contours ? o.contours : EMPTY);
+    if (map.getLayer('slope')) map.removeLayer('slope');
+    if (map.getSource('slope')) map.removeSource('slope');
+    if (o.showSlope && o.slope) {
+      map.addSource('slope', { type: 'image', url: o.slope.url, coordinates: o.slope.coordinates });
+      map.addLayer(
+        { id: 'slope', type: 'raster', source: 'slope', paint: { 'raster-opacity': o.slopeOpacity, 'raster-resampling': 'linear' } },
+        'contours',
+      );
+    }
+  }
+  useEffect(applyOverlay, [props.overlay]);
 
   useEffect(() => {
     const map = mapRef.current;
