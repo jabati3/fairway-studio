@@ -3,6 +3,7 @@ import MapView, { type TerrainOverlay } from './MapView';
 import { contourLines, fetchUsgsDem, sampleDem, slopeAt, slopeImage, SLOPE_CLASSES, type Dem } from './terrain/dem';
 import Profile from './Profile';
 import { getProvider, providers, type LngLat } from './elevation';
+import { fetchOsmCourse, type OsmCourse } from './osm/import';
 import { crossCheck, crossCheckSources, siteGrid, type CrossCheckReport } from './elevation/crosscheck';
 import { buildProfile, holeStats, type Hole, type TeeSet } from './golf/golf';
 
@@ -53,6 +54,32 @@ export default function App() {
     contours: null, slope: null, showContours: true, showSlope: false, slopeOpacity: 0.6,
   });
   const [hover, setHover] = useState<LngLat | null>(null);
+  const [osm, setOsm] = useState<OsmCourse | null>(null);
+  const [osmBusy, setOsmBusy] = useState(false);
+  const [osmMsg, setOsmMsg] = useState('');
+
+  async function importOsm() {
+    if (!bounds) return;
+    setOsmBusy(true);
+    setOsmMsg('');
+    try {
+      const c = await fetchOsmCourse(bounds[0], bounds[1]);
+      setOsm(c);
+      if (!c.features.features.length && !c.holes.length) setOsmMsg('Nothing golf-related is mapped in this view.');
+    } catch (e) {
+      setOsmMsg(e instanceof Error ? e.message : 'OpenStreetMap request failed.');
+    } finally {
+      setOsmBusy(false);
+    }
+  }
+
+  function useOsmHoles() {
+    if (!osm?.holes.length) return;
+    if (holes.length && !confirm(`Replace your ${holes.length} routed holes with ${osm.holes.length} from OpenStreetMap?`)) return;
+    const hs: Hole[] = osm.holes.map((h, i) => ({ id: uid(), number: h.ref ?? i + 1, points: h.points }));
+    setHoles(hs);
+    hs.forEach((h) => refreshProfile(h.id, h.points));
+  }
 
   async function loadTerrain() {
     if (!bounds) return;
@@ -300,6 +327,27 @@ export default function App() {
           })}
         </ol>
 
+        <details>
+          <summary>Course features (OpenStreetMap)</summary>
+          <p className="small muted">Imports greens, tees, fairways, bunkers, water and hole lines that volunteers have mapped. Coverage varies by course.</p>
+          <button className="wide" onClick={importOsm} disabled={osmBusy || !bounds || view.zoom < 13}>
+            {osmBusy ? 'Importing…' : 'Import features in this view'}
+          </button>
+          {osmMsg && <p className="small muted">{osmMsg}</p>}
+          {osm && (osm.features.features.length > 0 || osm.holes.length > 0) && (
+            <>
+              <p className="small">
+                {Object.entries(osm.counts).map(([k, n]) => `${n} ${k}${n === 1 ? '' : 's'}`).join(' · ') || 'No features'}
+                {osm.holes.length > 0 && ` · ${osm.holes.length} hole lines`}
+              </p>
+              {osm.holes.length > 0 && (
+                <button className="wide" onClick={useOsmHoles}>Use the {osm.holes.length} mapped holes as routings</button>
+              )}
+              <button className="wide" style={{ marginTop: 6 }} onClick={() => setOsm(null)}>Hide imported features</button>
+            </>
+          )}
+        </details>
+
         <details open>
           <summary>Terrain analysis (1 m LiDAR)</summary>
           <p className="small muted">Loads USGS bare-earth LiDAR for the area on screen, then draws contours and a slope map.</p>
@@ -411,6 +459,7 @@ export default function App() {
           onMovePoint={movePoint}
           onView={(center, zoom, b) => { setView({ center, zoom }); setBounds(b); }}
           onHover={setHover}
+          courseFeatures={osm?.features ?? null}
           overlay={overlay}
         />
       </main>

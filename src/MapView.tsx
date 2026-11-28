@@ -27,6 +27,7 @@ export interface MapViewProps {
   onView: (center: LngLat, zoom: number, bounds: [LngLat, LngLat]) => void;
   onHover: (p: LngLat | null) => void;
   overlay: TerrainOverlay;
+  courseFeatures: GeoJSON.FeatureCollection | null;
   initialView: { center: LngLat; zoom: number };
 }
 
@@ -140,6 +141,21 @@ export default function MapView(props: MapViewProps) {
     mapRef.current = map;
 
     map.on('load', () => {
+      map.addSource('course', { type: 'geojson', data: EMPTY });
+      const kindColor = [
+        'match', ['get', 'kind'],
+        'green', '#4ade80', 'tee', '#60a5fa', 'fairway', '#a3e635', 'bunker', '#fde68a',
+        'water', '#38bdf8', 'rough', '#65a30d', '#e5e7eb',
+      ];
+      map.addLayer({
+        id: 'course-fill', type: 'fill', source: 'course',
+        filter: ['!=', ['geometry-type'], 'LineString'],
+        paint: { 'fill-color': kindColor as never, 'fill-opacity': ['match', ['get', 'kind'], 'fairway', 0.18, 'rough', 0.08, 0.35] },
+      });
+      map.addLayer({
+        id: 'course-line', type: 'line', source: 'course',
+        paint: { 'line-color': kindColor as never, 'line-width': ['match', ['get', 'kind'], 'cartpath', 2, 1.2] },
+      });
       map.addSource('contours', { type: 'geojson', data: EMPTY });
       map.addLayer({
         id: 'contours',
@@ -200,6 +216,7 @@ export default function MapView(props: MapViewProps) {
       loaded.current = true;
       sync();
       applyOverlay();
+      applyCourse();
       applyTerrain();
     });
 
@@ -315,6 +332,13 @@ export default function MapView(props: MapViewProps) {
     }
   }
   useEffect(applyOverlay, [props.overlay]);
+
+  function applyCourse() {
+    const map = mapRef.current;
+    if (!map || !loaded.current) return;
+    (map.getSource('course') as GeoJSONSource).setData(live.current.courseFeatures ?? EMPTY);
+  }
+  useEffect(applyCourse, [props.courseFeatures]);
 
   useEffect(() => {
     const map = mapRef.current;
