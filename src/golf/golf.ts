@@ -1,5 +1,6 @@
 import type { ElevationProvider, LngLat } from '../elevation';
 import { terrariumProvider } from '../elevation/terrarium';
+import type { CrossCheckReport } from '../elevation/crosscheck';
 
 export const M_PER_YD = 0.9144;
 
@@ -11,6 +12,15 @@ export interface Hole {
   /** Elevation samples along the line (meters), filled in asynchronously. */
   profile?: { distYd: number; elevM: number }[];
   profileSource?: string;
+  /** Cross-check summary for the profile, when the cross-checked source was used. */
+  check?: HoleCheck;
+}
+
+export interface HoleCheck {
+  usedCounts: Record<string, number>;
+  overruled: number;
+  medianSpreadM: number | null;
+  points: number;
 }
 
 export function distM([lng1, lat1]: LngLat, [lng2, lat2]: LngLat): number {
@@ -71,12 +81,28 @@ export async function buildProfile(points: LngLat[], provider: ElevationProvider
   const yd = lengthYd(points);
   const n = Math.max(12, Math.min(40, Math.round(yd / 12)));
   const s = samplePoints(points, n);
-  let elev = await provider.getElevations(s.map((x) => x.p));
-  if (elev.some((v) => !Number.isFinite(v)) && provider !== terrariumProvider) {
-    const fb = await terrariumProvider.getElevations(s.map((x) => x.p));
-    elev = elev.map((v, i) => (Number.isFinite(v) ? v : fb[i]));
+  const pts = s.map((x) => x.p);
+  let elev: number[];
+  let check: HoleCheck | undefined;
+  const explain = (provider as { explain?: (p: LngLat[]) => Promise<CrossCheckReport> }).explain;
+  if (explain) {
+    const r = await explain(pts);
+    elev = r.values;
+    const spreads = r.spreadM.filter(Number.isFinite).sort((a, b) => a - b);
+    check = {
+      usedCounts: r.usedCounts,
+      overruled: r.overruled,
+      medianSpreadM: spreads.length ? spreads[Math.floor(spreads.length / 2)] : null,
+      points: pts.length,
+    };
+  } else {
+    elev = await provider.getElevations(pts);
+    if (elev.some((v) => !Number.isFinite(v)) && provider !== terrariumProvider) {
+      const fb = await terrariumProvider.getElevations(pts);
+      elev = elev.map((v, i) => (Number.isFinite(v) ? v : fb[i]));
+    }
   }
-  return s.map((x, i) => ({ distYd: x.distYd, elevM: elev[i] }));
+  return { profile: s.map((x, i) => ({ distYd: x.distYd, elevM: elev[i] })), check };
 }
 
 export interface HoleStats {

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import MapView from './MapView';
 import Profile from './Profile';
 import { getProvider, providers, type LngLat } from './elevation';
+import { crossCheck, crossCheckSources, siteGrid, type CrossCheckReport } from './elevation/crosscheck';
 import { buildProfile, holeStats, type Hole, type TeeSet } from './golf/golf';
 
 const STORE = 'fairway-studio:v1';
@@ -19,7 +20,7 @@ function load(): Saved {
   const fallback: Saved = {
     name: 'Untitled course',
     holes: [],
-    providerId: 'usgs-3dep',
+    providerId: 'cross-checked',
     teeSet: 'men',
     corridorYd: 60,
     view: { center: [-98.5, 39.5], zoom: 4 },
@@ -52,6 +53,13 @@ export default function App() {
   const [query, setQuery] = useState('');
   const [searchMsg, setSearchMsg] = useState('');
   const fileRef = useRef<HTMLInputElement>(null);
+  const [site, setSite] = useState<{ report: CrossCheckReport; busy: boolean } | null>(null);
+
+  async function checkSite() {
+    setSite((s) => (s ? { ...s, busy: true } : { report: null as never, busy: true }));
+    const report = await crossCheck(siteGrid(view.center));
+    setSite({ report, busy: false });
+  }
   const provider = getProvider(providerId);
 
   useEffect(() => {
@@ -64,8 +72,8 @@ export default function App() {
   const refreshProfile = useCallback(
     async (id: string, points: LngLat[]) => {
       try {
-        const profile = await buildProfile(points, provider);
-        setHoles((hs) => hs.map((h) => (h.id === id && JSON.stringify(h.points) === JSON.stringify(points) ? { ...h, profile, profileSource: provider.id } : h)));
+        const { profile, check } = await buildProfile(points, provider);
+        setHoles((hs) => hs.map((h) => (h.id === id && JSON.stringify(h.points) === JSON.stringify(points) ? { ...h, profile, check, profileSource: provider.id } : h)));
       } catch { /* leave profile empty; UI shows loading state */ }
     },
     [provider],
@@ -248,6 +256,7 @@ export default function App() {
                       {s.segments.length > 1 && <> · legs {s.segments.map((x) => Math.round(x)).join(' / ')} yd</>}
                     </p>
                     <Profile hole={h} />
+                    {h.check && <CheckNote check={h.check} />}
                     <p className="small muted">Drag the tee, turning points or green on the map to adjust.</p>
                     <div className="row">
                       <button onClick={(e) => { e.stopPropagation(); moveHole(h.id, -1); }}>↑</button>
@@ -288,6 +297,11 @@ export default function App() {
           </select>
           <p className="small muted">{provider.description}</p>
           <p className="small muted">Outside the US, gaps fall back to the worldwide terrain tiles automatically.</p>
+          <button className="wide" onClick={checkSite} disabled={site?.busy || view.zoom < 12}>
+            {site?.busy ? 'Checking…' : 'Check sources at this site'}
+          </button>
+          {view.zoom < 12 && <p className="small muted">Zoom in to a site first.</p>}
+          {site?.report && !site.busy && <SiteReport report={site.report} />}
         </details>
 
         <details>
@@ -321,6 +335,66 @@ export default function App() {
           onView={(center, zoom) => setView({ center, zoom })}
         />
       </main>
+    </div>
+  );
+}
+
+const NAMES: Record<string, string> = {
+  'usgs-3dep': 'USGS 3DEP LiDAR',
+  terrarium: 'AWS Terrain Tiles',
+  'open-meteo': 'Copernicus GLO-90',
+};
+
+function CheckNote({ check }: { check: NonNullable<Hole['check']> }) {
+  const [top] = Object.entries(check.usedCounts).sort((a, b) => b[1] - a[1]);
+  if (!top) return <p className="small muted">No elevation data here.</p>;
+  const ft = check.medianSpreadM == null ? null : check.medianSpreadM * 3.28084;
+  return (
+    <p className="small muted">
+      Elevation: {NAMES[top[0]] ?? top[0]} ({top[1]}/{check.points} points)
+      {ft != null && <> · sources agree within {ft < 1 ? '<1' : Math.round(ft)}′ (median)</>}
+      {check.overruled > 0 && <> · {check.overruled} suspect point{check.overruled > 1 ? 's' : ''} replaced</>}
+    </p>
+  );
+}
+
+function SiteReport({ report }: { report: CrossCheckReport }) {
+  const best = crossCheckSources.find((s) => {
+    const sum = report.sources.find((x) => x.id === s.id);
+    return sum && sum.coverage > 0.9;
+  });
+  const ft = (m: number | null) => (m == null ? '–' : `${(m * 3.28084).toFixed(1)}′`);
+  return (
+    <div className="site-report">
+      <table>
+        <thead>
+          <tr><th>Source</th><th>Coverage</th><th>Avg diff</th><th>Max diff</th></tr>
+        </thead>
+        <tbody>
+          {report.sources.map((s) => (
+            <tr key={s.id} className={s.id === best?.id ? 'best' : ''}>
+              <td>{NAMES[s.id] ?? s.id}</td>
+              <td>{Math.round(s.coverage * 100)}%</td>
+              <td>{ft(s.meanAbsDiffM)}</td>
+              <td>{ft(s.maxAbsDiffM)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <p className="small">
+        {best ? (
+          <>Most accurate here: <b>{NAMES[best.id]}</b>. </>
+        ) : (
+          <>No source covers this whole site. </>
+        )}
+        {best?.id === 'usgs-3dep'
+          ? 'Bare-earth LiDAR, about 4 inches vertical. Good enough for routing and rough grading. No paid data needed.'
+          : best?.id === 'terrarium'
+            ? 'About a 5 m grid. Fine for routing. For detailed grading, a drone survey would be worth paying for.'
+            : 'Coarse 90 m data only. Fine for a first look; get a drone or ground survey before detailed design.'}
+        {report.overruled > 0 && ` ${report.overruled} of ${report.values.length} points looked wrong in the best source and were replaced.`}
+      </p>
+      <p className="small muted">Differences are measured against the cross-checked value at {report.values.length} points across ~1.2 km.</p>
     </div>
   );
 }

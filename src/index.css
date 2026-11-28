@@ -94,3 +94,8 @@ details select { width: 100%; margin-top: 8px; }
   border: 2px solid #fff;
 }
 .hole-label.sel { background: #ffe066; color: #111; }
+
+.site-report table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 8px; }
+.site-report th, .site-report td { text-align: left; padding: 4px 3px; border-bottom: 1px solid var(--border); }
+.site-report th:not(:first-child), .site-report td:not(:first-child) { text-align: right; }
+.site-report tr.best td { font-weight: 700; color: var(--accent); }

@@ -24,19 +24,22 @@ Then open the address it prints (usually http://localhost:5173).
 
 ## Elevation sources
 
-All elevation goes through one interface, `ElevationProvider`, in `src/elevation/types.ts`.
+By default the app uses **Best free source (cross-checked)**. At every sample point it reads three free, independent datasets, then picks a value:
 
-| Source | Cost | Coverage | Accuracy |
+| Source | Coverage | Resolution | Trust |
 |---|---|---|---|
-| USGS 3DEP point queries (`usgs.ts`) | Free, no key | US | About 10 cm vertical where 1 m LiDAR exists |
-| AWS Terrain Tiles (`terrarium.ts`) | Free, no key | Worldwide | About 5 m grid; 1–3 m vertical in the US |
+| USGS 3DEP LiDAR (`usgs.ts`) | US | 1 m bare earth, ~10 cm vertical | 1st |
+| AWS Terrain Tiles (`terrarium.ts`) | Worldwide | ~5 m | 2nd |
+| Copernicus GLO-90 via Open-Meteo (`openmeteo.ts`) | Worldwide | 90 m, reads tree tops | 3rd |
 
-To add a paid or survey source later, such as Mapbox, Google, a drone survey GeoTIFF or an RTK topographic survey:
+The most trusted reading wins unless it sits far from both others, much further than they sit from each other. That pattern means a bad value (a data void or a spike), so the next source takes over. The rule lives in `src/elevation/pick.ts` and is tested by `npm test`.
 
-1. Create `src/elevation/<name>.ts` and export an object that implements `ElevationProvider`.
-2. Add it to the `providers` list in `src/elevation/index.ts`.
+Each hole shows which source it used and how closely the sources agreed. **Elevation source → Check sources at this site** compares all three across about 1.2 km around the map center and names the most accurate one.
 
-It then appears in the app under "Elevation source".
+### Adding a paid or survey source later
+
+1. Create `src/elevation/<name>.ts` and export an object that implements `ElevationProvider` (`src/elevation/types.ts`).
+2. Add it to `providers` in `src/elevation/index.ts`. To include it in the cross-check, also add it to `crossCheckSources` in `src/elevation/crosscheck.ts`, ranked by accuracy.
 
 ## Roadmap
 
