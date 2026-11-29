@@ -368,9 +368,17 @@ export default function App() {
                     <div className="green-box" onClick={(e) => e.stopPropagation()}>
                       <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
                         <strong className="small">Green</strong>
-                        <button onClick={() => { setGreenFor(h.id); setDraft([]); setDrawing(true); }}>
-                          {h.green ? 'Redraw outline' : 'Outline green'}
-                        </button>
+                        <div className="row">
+                          {h.green && (
+                            <button onClick={() => {
+                              const r = h.green!.outline;
+                              setFlyTo({ center: [r.reduce((a, p) => a + p[0], 0) / r.length, r.reduce((a, p) => a + p[1], 0) / r.length], zoom: 19.3, key: Date.now() });
+                            }}>Zoom to green</button>
+                          )}
+                          <button onClick={() => { setGreenFor(h.id); setDraft([]); setDrawing(true); }}>
+                            {h.green ? 'Redraw' : 'Outline green'}
+                          </button>
+                        </div>
                       </div>
                       {greenBusy[h.id] && <p className="small muted">{greenBusy[h.id]}</p>}
                       {h.green?.stats && <GreenReport stats={h.green.stats} />}
