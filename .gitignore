@@ -22,3 +22,6 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Club-specific data from private documents; kept out of the public repo
+private/
