@@ -68,7 +68,10 @@ export default function App() {
     const from = h.points[h.points.length - 2] ?? h.points[0];
     setGreenBusy((b) => ({ ...b, [holeId]: 'Measuring green from LiDAR…' }));
     try {
-      const { stats, image } = await analyzeGreen(outline, from, gs);
+      const { stats, image } = await analyzeGreen(outline, from, gs).catch(async () => {
+        await new Promise((r) => setTimeout(r, 1500));
+        return analyzeGreen(outline, from, gs);
+      });
       setHoles((hs) => hs.map((x) => (x.id === holeId ? { ...x, green: { outline, stats } } : x)));
       setGreenImages((m) => ({ ...m, [holeId]: image }));
       setGreenBusy((b) => { const n = { ...b }; delete n[holeId]; return n; });
@@ -77,8 +80,9 @@ export default function App() {
     }
   }
 
-  function rerunAllGreens(gs: GreenSettings) {
-    holes.forEach((h) => h.green && runGreen(h.id, h.green.outline, gs));
+  async function rerunAllGreens(gs: GreenSettings) {
+    // One at a time: the free USGS service throttles bursts of requests.
+    for (const h of holes) if (h.green) await runGreen(h.id, h.green.outline, gs);
   }
   const [osm, setOsm] = useState<OsmCourse | null>(null);
   const [osmBusy, setOsmBusy] = useState(false);
