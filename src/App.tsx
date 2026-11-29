@@ -6,6 +6,8 @@ import { getProvider, providers, type LngLat } from './elevation';
 import { fetchOsmCourse, type OsmCourse } from './osm/import';
 import { crossCheck, crossCheckSources, siteGrid, type CrossCheckReport } from './elevation/crosscheck';
 import { buildProfile, holeStats, type Hole, type TeeSet } from './golf/golf';
+import { applyEdits, cutFillImage, earthwork, fetchShapingBase, type ShapeEdit } from './golf/shaping';
+import type { Dem as DemT } from './terrain/dem';
 import { analyzeGreen, DEFAULT_GREEN_SETTINGS, maxCuppingSlope, type GreenSettings, type GreenStats } from './golf/green';
 
 const STORE = 'fairway-studio:v1';
@@ -39,6 +41,7 @@ function load(): Saved {
 }
 
 const uid = () => Math.random().toString(36).slice(2, 10);
+type ImgT = { url: string; coordinates: [LngLat, LngLat, LngLat, LngLat] };
 
 export default function App() {
   const initial = useMemo(load, []);
@@ -78,6 +81,70 @@ export default function App() {
     } catch (e) {
       setGreenBusy((b) => ({ ...b, [holeId]: e instanceof Error ? e.message : 'Green analysis failed.' }));
     }
+  }
+
+  // ---- Green shaping ----
+  type Tool = { kind: ShapeEdit['kind']; radiusFt: number; slopePct: number; heightIn: number };
+  const [shapingFor, setShapingFor] = useState<string | null>(null);
+  const [tool, setTool] = useState<Tool>({ kind: 'soften', radiusFt: 25, slopePct: 2, heightIn: 6 });
+  const [shapeView, setShapeView] = useState<'design' | 'cutfill' | 'existing'>('design');
+  const [shapeBusy, setShapeBusy] = useState('');
+  const bases = useRef<Record<string, DemT>>({});
+  const [shapeImages, setShapeImages] = useState<Record<string, { design: ImgT; cutfill: ImgT; existing?: ImgT }>>({});
+
+  async function recomputeDesign(holeId: string, edits: ShapeEdit[]) {
+    const h = holes.find((x) => x.id === holeId);
+    if (!h?.green) return;
+    setShapeBusy('Working…');
+    try {
+      let base = bases.current[holeId];
+      if (!base) {
+        setShapeBusy('Loading LiDAR around the green…');
+        base = await fetchShapingBase(h.green.outline);
+        bases.current[holeId] = base;
+      }
+      const design = applyEdits(base, edits);
+      const from = h.points[h.points.length - 2] ?? h.points[0];
+      // Measure existing and proposed on the same LiDAR grid so the comparison is like for like.
+      const [existing, proposed] = await Promise.all([
+        analyzeGreen(h.green.outline, from, greenSettings, base),
+        analyzeGreen(h.green.outline, from, greenSettings, design),
+      ]);
+      const ew = earthwork(base, design);
+      setHoles((hs) => hs.map((x) => (x.id === holeId && x.green ? {
+        ...x,
+        green: { ...x.green, edits, baseStats: existing.stats, designStats: proposed.stats, earthwork: ew },
+      } : x)));
+      setShapeImages((m) => ({ ...m, [holeId]: { design: proposed.image, cutfill: cutFillImage(base!, design) } }));
+      setShapeImages((m) => ({ ...m, [holeId]: { ...m[holeId], existing: existing.image } }));
+      setShapeBusy('');
+    } catch (e) {
+      setShapeBusy(e instanceof Error ? e.message : 'Shaping failed.');
+    }
+  }
+
+  function startShaping(holeId: string) {
+    const h = holes.find((x) => x.id === holeId);
+    if (!h?.green) return;
+    setShapingFor(holeId);
+    setSelectedId(holeId);
+    setDrawing(false);
+    const r = h.green.outline;
+    setFlyTo({ center: [r.reduce((a, p) => a + p[0], 0) / r.length, r.reduce((a, p) => a + p[1], 0) / r.length], zoom: 19.3, key: Date.now() });
+    recomputeDesign(holeId, h.green.edits ?? []);
+  }
+
+  function addEdit(p: LngLat) {
+    if (!shapingFor) return;
+    const h = holes.find((x) => x.id === shapingFor);
+    const e: ShapeEdit = tool.kind === 'soften'
+      ? { id: uid(), kind: 'soften', center: p, radiusFt: tool.radiusFt, slopePct: tool.slopePct }
+      : { id: uid(), kind: tool.kind, center: p, radiusFt: tool.radiusFt, heightIn: tool.heightIn };
+    recomputeDesign(shapingFor, [...(h?.green?.edits ?? []), e]);
+  }
+
+  function setEdits(holeId: string, edits: ShapeEdit[]) {
+    recomputeDesign(holeId, edits);
   }
 
   async function rerunAllGreens(gs: GreenSettings) {
@@ -175,6 +242,7 @@ export default function App() {
   }, [providerId]);
 
   function finishDraft() {
+    if (shapingFor) return;
     if (greenFor) {
       const ring = draft.filter((p, i) => i === 0 || p[0] !== draft[i - 1][0] || p[1] !== draft[i - 1][1]);
       if (ring.length >= 3) {
@@ -205,6 +273,16 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (shapingFor) {
+        const tag = (e.target as HTMLElement)?.tagName;
+        if (tag === 'INPUT' || tag === 'SELECT') return;
+        if (e.key === 'Escape') setShapingFor(null);
+        if (e.key === 'Backspace') {
+          const h = holes.find((x) => x.id === shapingFor);
+          if (h?.green?.edits?.length) setEdits(shapingFor, h.green.edits.slice(0, -1));
+        }
+        return;
+      }
       if (!drawing) return;
       if (e.key === 'Enter') finishDraft();
       if (e.key === 'Escape') cancelDraft();
@@ -381,7 +459,25 @@ export default function App() {
                         </div>
                       </div>
                       {greenBusy[h.id] && <p className="small muted">{greenBusy[h.id]}</p>}
-                      {h.green?.stats && <GreenReport stats={h.green.stats} />}
+                      {h.green?.stats && shapingFor !== h.id && <GreenReport stats={h.green.stats} />}
+                      {h.green && shapingFor !== h.id && (
+                        <button className="wide" style={{ marginTop: 6 }} onClick={() => startShaping(h.id)}>
+                          {h.green.edits?.length ? `Edit shaping (${h.green.edits.length} change${h.green.edits.length === 1 ? '' : 's'})` : 'Shape this green'}
+                        </button>
+                      )}
+                      {h.green && shapingFor === h.id && (
+                        <ShapingPanel
+                          green={h.green}
+                          tool={tool}
+                          setTool={setTool}
+                          view={shapeView}
+                          setView={setShapeView}
+                          busy={shapeBusy}
+                          onRemove={(id) => setEdits(h.id, (h.green!.edits ?? []).filter((e) => e.id !== id))}
+                          onClear={() => setEdits(h.id, [])}
+                          onDone={() => setShapingFor(null)}
+                        />
+                      )}
                       {!h.green && <p className="small muted">Trace the putting surface to measure its area, slopes and cupping area from LiDAR.</p>}
                     </div>
                     <p className="small muted">Drag the tee, turning points or green on the map to adjust.</p>
@@ -548,7 +644,7 @@ export default function App() {
         <MapView
           holes={holes}
           draft={draft}
-          drawing={drawing}
+          drawing={drawing || !!shapingFor}
           selectedId={selectedId}
           terrain3d={terrain3d}
           exaggeration={exaggeration}
@@ -556,7 +652,7 @@ export default function App() {
           corridorYd={corridorYd}
           flyTo={flyTo}
           initialView={initial.view}
-          onMapClick={(p) => setDraft((d) => [...d, p])}
+          onMapClick={(p) => (shapingFor ? addEdit(p) : setDraft((d) => [...d, p]))}
           onFinishDraft={finishDraft}
           onSelect={setSelectedId}
           onMovePoint={movePoint}
@@ -565,7 +661,11 @@ export default function App() {
           courseFeatures={osm?.features ?? null}
           overlay={overlay}
           greens={holes.filter((h) => h.green).map((h) => ({ id: h.id, ring: h.green!.outline }))}
-          greenImage={selectedId ? greenImages[selectedId] ?? null : null}
+          greenImage={
+            shapingFor && shapingFor === selectedId && shapeImages[shapingFor]
+              ? shapeImages[shapingFor][shapeView] ?? null
+              : selectedId ? greenImages[selectedId] ?? null : null
+          }
           drawingGreen={!!greenFor}
         />
       </main>
@@ -663,6 +763,93 @@ function GreenReport({ stats: g }: { stats: GreenStats }) {
         <span style={{ color: '#94a3b8' }}>■</span> flat but within {g.settings.edgeBufferFt} ft of the edge.
         Without the edge rule, {Math.round(g.flatSqFt).toLocaleString()} sq ft is flat enough.
       </p>
+    </div>
+  );
+}
+
+function ShapingPanel(props: {
+  green: NonNullable<Hole['green']>;
+  tool: { kind: ShapeEdit['kind']; radiusFt: number; slopePct: number; heightIn: number };
+  setTool: (f: (t: { kind: ShapeEdit['kind']; radiusFt: number; slopePct: number; heightIn: number }) => { kind: ShapeEdit['kind']; radiusFt: number; slopePct: number; heightIn: number }) => void;
+  view: 'design' | 'cutfill' | 'existing';
+  setView: (v: 'design' | 'cutfill' | 'existing') => void;
+  busy: string;
+  onRemove: (id: string) => void;
+  onClear: () => void;
+  onDone: () => void;
+}) {
+  const { green: g, tool, setTool } = props;
+  const before = g.baseStats ?? g.stats;
+  const after = g.designStats;
+  const ew = g.earthwork;
+  const edits = g.edits ?? [];
+  const fmt = (n: number) => Math.round(n).toLocaleString();
+  const delta = (a?: number, b?: number, unit = '') => (a == null || b == null ? '' : `${b - a >= 0 ? '+' : '−'}${fmt(Math.abs(b - a))}${unit}`);
+  return (
+    <div className="shaping small">
+      <p className="muted" style={{ margin: '6px 0' }}>Pick a tool, then click on the green to apply it. Backspace undoes the last change.</p>
+      <div className="seg-btns" role="radiogroup" aria-label="Shaping tool">
+        {(['soften', 'raise', 'lower'] as const).map((k) => (
+          <button key={k} role="radio" aria-checked={tool.kind === k} className={tool.kind === k ? 'on' : ''} onClick={() => setTool((t) => ({ ...t, kind: k }))}>
+            {k === 'soften' ? 'Soften slope' : k === 'raise' ? 'Raise' : 'Lower'}
+          </button>
+        ))}
+      </div>
+      <label>Size: {tool.radiusFt} ft radius
+        <input type="range" min={8} max={60} step={1} value={tool.radiusFt} onChange={(e) => setTool((t) => ({ ...t, radiusFt: Number(e.target.value) }))} />
+      </label>
+      {tool.kind === 'soften' ? (
+        <label>New slope: {tool.slopePct.toFixed(1)}%
+          <input type="range" min={0.5} max={4} step={0.1} value={tool.slopePct} onChange={(e) => setTool((t) => ({ ...t, slopePct: Number(e.target.value) }))} />
+        </label>
+      ) : (
+        <label>Height: {tool.heightIn} in
+          <input type="range" min={1} max={24} step={1} value={tool.heightIn} onChange={(e) => setTool((t) => ({ ...t, heightIn: Number(e.target.value) }))} />
+        </label>
+      )}
+      {tool.kind === 'soften' && tool.slopePct < 1 && <p className="warn-text">Under 1% a green drains poorly. Most architects keep at least 1–1.5%.</p>}
+      {props.busy && <p className="muted">{props.busy}</p>}
+
+      {before && after && (
+        <table className="compare">
+          <thead><tr><th></th><th>Existing</th><th>Proposed</th><th>Change</th></tr></thead>
+          <tbody>
+            <tr><td>Cupping area</td><td>{fmt(before.cuppingSqFt)}</td><td>{fmt(after.cuppingSqFt)}</td><td className="chg">{delta(before.cuppingSqFt, after.cuppingSqFt)}</td></tr>
+            <tr><td>Marginal</td><td>{fmt(before.marginalSqFt ?? 0)}</td><td>{fmt(after.marginalSqFt ?? 0)}</td><td className="chg">{delta(before.marginalSqFt, after.marginalSqFt)}</td></tr>
+            <tr><td>Share of green</td><td>{Math.round(before.cuppingPct)}%</td><td>{Math.round(after.cuppingPct)}%</td><td></td></tr>
+            <tr><td>Average slope</td><td>{before.meanSlopePct.toFixed(1)}%</td><td>{after.meanSlopePct.toFixed(1)}%</td><td></td></tr>
+          </tbody>
+        </table>
+      )}
+      {ew && edits.length > 0 && (
+        <p style={{ margin: '6px 0' }}>
+          Earthwork: <b>{fmt(ew.cutYd3)} yd³ cut</b>, <b>{fmt(ew.fillYd3)} yd³ fill</b>
+          {' '}(net {ew.fillYd3 - ew.cutYd3 >= 0 ? 'import' : 'export'} {fmt(Math.abs(ew.fillYd3 - ew.cutYd3))} yd³).
+          Deepest cut {Math.abs(ew.maxCutIn).toFixed(1)} in, highest fill {ew.maxFillIn.toFixed(1)} in, {fmt(ew.disturbedSqFt)} sq ft disturbed.
+        </p>
+      )}
+      <div className="seg-btns" role="radiogroup" aria-label="Map view">
+        {(['design', 'cutfill', 'existing'] as const).map((v) => (
+          <button key={v} role="radio" aria-checked={props.view === v} className={props.view === v ? 'on' : ''} onClick={() => props.setView(v)}>
+            {v === 'design' ? 'Proposed' : v === 'cutfill' ? 'Cut / fill' : 'Existing'}
+          </button>
+        ))}
+      </div>
+      {props.view === 'cutfill' && <p className="muted" style={{ margin: '4px 0' }}><span style={{ color: '#dc2626' }}>■</span> cut · <span style={{ color: '#2563eb' }}>■</span> fill (darker = deeper, full colour at 6 in)</p>}
+      {edits.length > 0 && (
+        <ol className="edits">
+          {edits.map((e, i) => (
+            <li key={e.id}>
+              <span>{i + 1}. {e.kind === 'soften' ? `Soften to ${e.slopePct.toFixed(1)}%` : `${e.kind === 'raise' ? 'Raise' : 'Lower'} ${e.heightIn} in`}, {e.radiusFt} ft radius</span>
+              <button onClick={() => props.onRemove(e.id)} aria-label={`Remove change ${i + 1}`}>✕</button>
+            </li>
+          ))}
+        </ol>
+      )}
+      <div className="row" style={{ marginTop: 6 }}>
+        <button className="primary" onClick={props.onDone}>Done</button>
+        {edits.length > 0 && <button className="danger" onClick={props.onClear}>Remove all changes</button>}
+      </div>
     </div>
   );
 }

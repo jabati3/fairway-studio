@@ -116,3 +116,17 @@ details select { width: 100%; margin-top: 8px; }
 .greens-table th:first-child, .greens-table td:first-child { text-align: left; }
 .greens-table tr { cursor: pointer; }
 .greens-table td.warn { color: var(--danger); font-weight: 600; }
+
+.shaping { display: grid; gap: 6px; margin-top: 6px; }
+.seg-btns { display: flex; gap: 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.seg-btns button { flex: 1; border: 0; border-radius: 0; padding: 6px 4px; font-size: 13px; }
+.seg-btns button + button { border-left: 1px solid var(--border); }
+.seg-btns button.on { background: var(--accent); color: var(--accent-text); font-weight: 600; }
+.compare { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.compare th, .compare td { padding: 4px 3px; border-bottom: 1px solid var(--border); text-align: right; }
+.compare th:first-child, .compare td:first-child { text-align: left; }
+.compare td.chg { font-weight: 600; color: var(--accent); }
+.edits { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.edits li { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+.edits button { padding: 2px 8px; }
+.warn-text { color: var(--danger); margin: 0; }
