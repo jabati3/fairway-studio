@@ -107,3 +107,12 @@ details select { width: 100%; margin-top: 8px; }
   position: absolute; z-index: 2; left: 12px; top: 12px; padding: 6px 10px; border-radius: 8px;
   background: rgba(0, 0, 0, 0.72); color: #fff; font-size: 13px; font-variant-numeric: tabular-nums; pointer-events: none;
 }
+
+.green-box { margin-top: 8px; padding: 8px; border: 1px solid var(--border); border-radius: 8px; cursor: default; }
+.bar { display: flex; height: 10px; border-radius: 5px; overflow: hidden; margin: 6px 0 2px; }
+.bar span { display: block; height: 100%; }
+.greens-table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 8px; }
+.greens-table th, .greens-table td { padding: 4px 3px; border-bottom: 1px solid var(--border); text-align: right; }
+.greens-table th:first-child, .greens-table td:first-child { text-align: left; }
+.greens-table tr { cursor: pointer; }
+.greens-table td.warn { color: var(--danger); font-weight: 600; }

@@ -1,6 +1,7 @@
 import type { ElevationProvider, LngLat } from '../elevation';
 import { terrariumProvider } from '../elevation/terrarium';
 import type { CrossCheckReport } from '../elevation/crosscheck';
+import type { GreenStats } from './green';
 
 export const M_PER_YD = 0.9144;
 
@@ -14,6 +15,8 @@ export interface Hole {
   profileSource?: string;
   /** Cross-check summary for the profile, when the cross-checked source was used. */
   check?: HoleCheck;
+  /** Putting green outline and its LiDAR analysis. */
+  green?: { outline: LngLat[]; stats?: GreenStats };
 }
 
 export interface HoleCheck {

@@ -28,6 +28,10 @@ export interface MapViewProps {
   onHover: (p: LngLat | null) => void;
   overlay: TerrainOverlay;
   courseFeatures: GeoJSON.FeatureCollection | null;
+  /** Green outlines (closed rings) keyed by hole id, plus the analysis image for the selected green. */
+  greens: { id: string; ring: LngLat[] }[];
+  greenImage: { url: string; coordinates: [LngLat, LngLat, LngLat, LngLat] } | null;
+  drawingGreen: boolean;
   initialView: { center: LngLat; zoom: number };
 }
 
@@ -156,6 +160,11 @@ export default function MapView(props: MapViewProps) {
         id: 'course-line', type: 'line', source: 'course',
         paint: { 'line-color': kindColor as never, 'line-width': ['match', ['get', 'kind'], 'cartpath', 2, 1.2] },
       });
+      map.addSource('greens', { type: 'geojson', data: EMPTY });
+      map.addLayer({
+        id: 'greens-line', type: 'line', source: 'greens',
+        paint: { 'line-color': ['case', ['get', 'sel'], '#ffe066', '#bbf7d0'], 'line-width': ['case', ['get', 'sel'], 2.5, 1.5], 'line-dasharray': [3, 1] },
+      });
       map.addSource('contours', { type: 'geojson', data: EMPTY });
       map.addLayer({
         id: 'contours',
@@ -217,6 +226,7 @@ export default function MapView(props: MapViewProps) {
       sync();
       applyOverlay();
       applyCourse();
+      applyGreens();
       applyTerrain();
     });
 
@@ -283,7 +293,8 @@ export default function MapView(props: MapViewProps) {
   function sync() {
     const map = mapRef.current;
     if (!map || !loaded.current) return;
-    const g = holesToGeo(live.current.holes, live.current.draft, live.current.selectedId);
+    const d = live.current.draft;
+    const g = holesToGeo(live.current.holes, live.current.drawingGreen && d.length > 2 ? [...d, d[0]] : d, live.current.selectedId);
     (map.getSource('lines') as GeoJSONSource).setData(g.lines);
     (map.getSource('pts') as GeoJSONSource).setData(g.pts);
     (map.getSource('draft') as GeoJSONSource).setData(g.draft);
@@ -313,7 +324,7 @@ export default function MapView(props: MapViewProps) {
     map.setLayoutProperty('hillshade', 'visibility', p.hillshade ? 'visible' : 'none');
   }
 
-  useEffect(sync, [props.holes, props.draft, props.selectedId]);
+  useEffect(sync, [props.holes, props.draft, props.selectedId, props.drawingGreen]);
   useEffect(applyTerrain, [props.terrain3d, props.exaggeration, props.hillshade]);
 
   function applyOverlay() {
@@ -339,6 +350,27 @@ export default function MapView(props: MapViewProps) {
     (map.getSource('course') as GeoJSONSource).setData(live.current.courseFeatures ?? EMPTY);
   }
   useEffect(applyCourse, [props.courseFeatures]);
+
+  function applyGreens() {
+    const map = mapRef.current;
+    if (!map || !loaded.current) return;
+    const p = live.current;
+    (map.getSource('greens') as GeoJSONSource).setData({
+      type: 'FeatureCollection',
+      features: p.greens.map((g) => ({
+        type: 'Feature',
+        properties: { sel: g.id === p.selectedId },
+        geometry: { type: 'LineString', coordinates: [...g.ring, g.ring[0]] },
+      })),
+    });
+    if (map.getLayer('green-img')) map.removeLayer('green-img');
+    if (map.getSource('green-img')) map.removeSource('green-img');
+    if (p.greenImage) {
+      map.addSource('green-img', { type: 'image', url: p.greenImage.url, coordinates: p.greenImage.coordinates });
+      map.addLayer({ id: 'green-img', type: 'raster', source: 'green-img', paint: { 'raster-opacity': 0.75, 'raster-resampling': 'nearest' } }, 'greens-line');
+    }
+  }
+  useEffect(applyGreens, [props.greens, props.greenImage, props.selectedId]);
 
   useEffect(() => {
     const map = mapRef.current;

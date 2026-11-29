@@ -6,6 +6,7 @@ import { getProvider, providers, type LngLat } from './elevation';
 import { fetchOsmCourse, type OsmCourse } from './osm/import';
 import { crossCheck, crossCheckSources, siteGrid, type CrossCheckReport } from './elevation/crosscheck';
 import { buildProfile, holeStats, type Hole, type TeeSet } from './golf/golf';
+import { analyzeGreen, DEFAULT_GREEN_SETTINGS, maxCuppingSlope, type GreenSettings, type GreenStats } from './golf/green';
 
 const STORE = 'fairway-studio:v1';
 
@@ -16,6 +17,7 @@ interface Saved {
   teeSet: TeeSet;
   corridorYd: number;
   view: { center: LngLat; zoom: number };
+  greenSettings: GreenSettings;
 }
 
 function load(): Saved {
@@ -26,6 +28,7 @@ function load(): Saved {
     teeSet: 'men',
     corridorYd: 60,
     view: { center: [-98.5, 39.5], zoom: 4 },
+    greenSettings: DEFAULT_GREEN_SETTINGS,
   };
   try {
     const raw = localStorage.getItem(STORE);
@@ -54,6 +57,29 @@ export default function App() {
     contours: null, slope: null, showContours: true, showSlope: false, slopeOpacity: 0.6,
   });
   const [hover, setHover] = useState<LngLat | null>(null);
+  const [greenSettings, setGreenSettings] = useState<GreenSettings>(initial.greenSettings);
+  const [greenFor, setGreenFor] = useState<string | null>(null);
+  const [greenImages, setGreenImages] = useState<Record<string, { url: string; coordinates: [LngLat, LngLat, LngLat, LngLat] }>>({});
+  const [greenBusy, setGreenBusy] = useState<Record<string, string>>({});
+
+  async function runGreen(holeId: string, outline: LngLat[], gs: GreenSettings = greenSettings) {
+    const h = holes.find((x) => x.id === holeId);
+    if (!h) return;
+    const from = h.points[h.points.length - 2] ?? h.points[0];
+    setGreenBusy((b) => ({ ...b, [holeId]: 'Measuring green from LiDAR…' }));
+    try {
+      const { stats, image } = await analyzeGreen(outline, from, gs);
+      setHoles((hs) => hs.map((x) => (x.id === holeId ? { ...x, green: { outline, stats } } : x)));
+      setGreenImages((m) => ({ ...m, [holeId]: image }));
+      setGreenBusy((b) => { const n = { ...b }; delete n[holeId]; return n; });
+    } catch (e) {
+      setGreenBusy((b) => ({ ...b, [holeId]: e instanceof Error ? e.message : 'Green analysis failed.' }));
+    }
+  }
+
+  function rerunAllGreens(gs: GreenSettings) {
+    holes.forEach((h) => h.green && runGreen(h.id, h.green.outline, gs));
+  }
   const [osm, setOsm] = useState<OsmCourse | null>(null);
   const [osmBusy, setOsmBusy] = useState(false);
   const [osmMsg, setOsmMsg] = useState('');
@@ -121,10 +147,10 @@ export default function App() {
 
   useEffect(() => {
     try {
-      const data: Saved = { name, holes, providerId, teeSet, corridorYd, view };
+      const data: Saved = { name, holes, providerId, teeSet, corridorYd, view, greenSettings };
       localStorage.setItem(STORE, JSON.stringify(data));
     } catch { /* storage unavailable: the course still works, just isn't remembered */ }
-  }, [name, holes, providerId, teeSet, corridorYd, view]);
+  }, [name, holes, providerId, teeSet, corridorYd, view, greenSettings]);
 
   const refreshProfile = useCallback(
     async (id: string, points: LngLat[]) => {
@@ -145,6 +171,17 @@ export default function App() {
   }, [providerId]);
 
   function finishDraft() {
+    if (greenFor) {
+      const ring = draft.filter((p, i) => i === 0 || p[0] !== draft[i - 1][0] || p[1] !== draft[i - 1][1]);
+      if (ring.length >= 3) {
+        setHoles((hs) => hs.map((x) => (x.id === greenFor ? { ...x, green: { outline: ring } } : x)));
+        runGreen(greenFor, ring);
+      }
+      setGreenFor(null);
+      setDraft([]);
+      setDrawing(false);
+      return;
+    }
     const pts = draft.filter((p, i) => i === 0 || p[0] !== draft[i - 1][0] || p[1] !== draft[i - 1][1]);
     if (pts.length >= 2) {
       const h: Hole = { id: uid(), number: holes.length + 1, points: pts };
@@ -157,6 +194,7 @@ export default function App() {
   }
 
   function cancelDraft() {
+    setGreenFor(null);
     setDraft([]);
     setDrawing(false);
   }
@@ -272,13 +310,22 @@ export default function App() {
             </button>
           ) : (
             <div className="drawbox">
-              <p>
-                Click the <b>tee</b>, then any <b>turning points</b>, then the <b>green</b>. Double-click or press
-                Enter to finish. Backspace undoes a point, Esc cancels.
-              </p>
-              <p className="big">{Math.round(draftYd)} yd</p>
+              {greenFor ? (
+                <p>
+                  Outlining the <b>green on hole {holes.find((x) => x.id === greenFor)?.number}</b>. Click around the
+                  edge of the putting surface (8–15 points works well). Double-click or press Enter to finish.
+                </p>
+              ) : (
+                <>
+                  <p>
+                    Click the <b>tee</b>, then any <b>turning points</b>, then the <b>green</b>. Double-click or press
+                    Enter to finish. Backspace undoes a point, Esc cancels.
+                  </p>
+                  <p className="big">{Math.round(draftYd)} yd</p>
+                </>
+              )}
               <div className="row">
-                <button className="primary" onClick={finishDraft} disabled={draft.length < 2}>Finish</button>
+                <button className="primary" onClick={finishDraft} disabled={draft.length < (greenFor ? 3 : 2)}>Finish</button>
                 <button onClick={() => setDraft((d) => d.slice(0, -1))} disabled={!draft.length}>Undo</button>
                 <button onClick={cancelDraft}>Cancel</button>
               </div>
@@ -314,6 +361,17 @@ export default function App() {
                     </p>
                     <Profile hole={h} />
                     {h.check && <CheckNote check={h.check} />}
+                    <div className="green-box" onClick={(e) => e.stopPropagation()}>
+                      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                        <strong className="small">Green</strong>
+                        <button onClick={() => { setGreenFor(h.id); setDraft([]); setDrawing(true); }}>
+                          {h.green ? 'Redraw outline' : 'Outline green'}
+                        </button>
+                      </div>
+                      {greenBusy[h.id] && <p className="small muted">{greenBusy[h.id]}</p>}
+                      {h.green?.stats && <GreenReport stats={h.green.stats} />}
+                      {!h.green && <p className="small muted">Trace the putting surface to measure its area, slopes and cupping area from LiDAR.</p>}
+                    </div>
                     <p className="small muted">Drag the tee, turning points or green on the map to adjust.</p>
                     <div className="row">
                       <button onClick={(e) => { e.stopPropagation(); moveHole(h.id, -1); }}>↑</button>
@@ -345,6 +403,38 @@ export default function App() {
               )}
               <button className="wide" style={{ marginTop: 6 }} onClick={() => setOsm(null)}>Hide imported features</button>
             </>
+          )}
+        </details>
+
+        <details>
+          <summary>Greens</summary>
+          <label>Green speed (Stimpmeter) {greenSettings.stimpFt.toFixed(1)} ft
+            <input type="range" min={7} max={14} step={0.5} value={greenSettings.stimpFt}
+              onChange={(e) => setGreenSettings((g) => ({ ...g, stimpFt: Number(e.target.value) }))} />
+          </label>
+          <label>Hole locations at least {greenSettings.edgeBufferFt} ft from the edge
+            <input type="range" min={6} max={21} step={1} value={greenSettings.edgeBufferFt}
+              onChange={(e) => setGreenSettings((g) => ({ ...g, edgeBufferFt: Number(e.target.value) }))} />
+          </label>
+          <p className="small muted">At {greenSettings.stimpFt.toFixed(1)} ft, hole locations need slopes of {maxCuppingSlope(greenSettings.stimpFt).toFixed(2)}% or less (rule of thumb).</p>
+          <button className="wide" onClick={() => rerunAllGreens(greenSettings)} disabled={!holes.some((h) => h.green)}>Re-measure all greens</button>
+          {holes.some((h) => h.green?.stats) && (
+            <table className="greens-table">
+              <thead><tr><th>Hole</th><th>Area</th><th>Cupping</th><th>Avg slope</th></tr></thead>
+              <tbody>
+                {holes.filter((h) => h.green?.stats).map((h) => {
+                  const g = h.green!.stats!;
+                  return (
+                    <tr key={h.id} onClick={() => setSelectedId(h.id)}>
+                      <td>{h.number}</td>
+                      <td>{Math.round(g.areaSqFt).toLocaleString()}</td>
+                      <td className={g.cuppingPct < 30 ? 'warn' : ''}>{Math.round(g.cuppingSqFt).toLocaleString()} ({Math.round(g.cuppingPct)}%)</td>
+                      <td>{g.meanSlopePct.toFixed(1)}%</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
           )}
         </details>
 
@@ -461,6 +551,9 @@ export default function App() {
           onHover={setHover}
           courseFeatures={osm?.features ?? null}
           overlay={overlay}
+          greens={holes.filter((h) => h.green).map((h) => ({ id: h.id, ring: h.green!.outline }))}
+          greenImage={selectedId ? greenImages[selectedId] ?? null : null}
+          drawingGreen={!!greenFor}
         />
       </main>
     </div>
@@ -523,6 +616,38 @@ function SiteReport({ report }: { report: CrossCheckReport }) {
         {report.overruled > 0 && ` ${report.overruled} of ${report.values.length} points looked wrong in the best source and were replaced.`}
       </p>
       <p className="small muted">Differences are measured against the cross-checked value at {report.values.length} points across ~1.2 km.</p>
+    </div>
+  );
+}
+
+function GreenReport({ stats: g }: { stats: GreenStats }) {
+  const colors = ['#3182bd', '#74c476', '#ffed6f', '#fd8d3c', '#e31a1c'];
+  return (
+    <div className="small">
+      <p style={{ margin: '6px 0' }}>
+        <b>{Math.round(g.areaSqFt).toLocaleString()} sq ft</b> · cupping area{' '}
+        <b>{Math.round(g.cuppingSqFt).toLocaleString()} sq ft ({Math.round(g.cuppingPct)}%)</b>
+      </p>
+      <div className="bar">
+        {g.breakdown.map((b, i) => (
+          <span key={b.label} style={{ width: `${b.share * 100}%`, background: colors[i] }} title={`${b.label}: ${Math.round(b.share * 100)}%`} />
+        ))}
+      </div>
+      <div className="legend">
+        {g.breakdown.map((b, i) => (
+          <span key={b.label}><i style={{ background: colors[i] }} />{b.label} {Math.round(b.share * 100)}%</span>
+        ))}
+      </div>
+      <p style={{ margin: '4px 0' }}>
+        Average slope {g.meanSlopePct.toFixed(1)}%, steepest areas {g.maxSlopePct.toFixed(1)}%, {g.reliefFt.toFixed(1)} ft of relief.
+        Overall the green {g.fall.description} at about {g.fall.pct.toFixed(1)}%.
+      </p>
+      <p className="muted" style={{ margin: '4px 0' }}>
+        On the map: <span style={{ color: '#22c55e' }}>■</span> hole locations ·{' '}
+        <span style={{ color: '#ef4444' }}>■</span> steeper than {g.thresholdPct.toFixed(2)}% ·{' '}
+        <span style={{ color: '#94a3b8' }}>■</span> flat but within {g.settings.edgeBufferFt} ft of the edge.
+        Without the edge rule, {Math.round(g.flatSqFt).toLocaleString()} sq ft is flat enough.
+      </p>
     </div>
   );
 }
