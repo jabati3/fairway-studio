@@ -432,7 +432,7 @@ export default function App() {
           <button className="wide" onClick={() => rerunAllGreens(greenSettings)} disabled={!holes.some((h) => h.green)}>Re-measure all greens</button>
           {holes.some((h) => h.green?.stats) && (
             <table className="greens-table">
-              <thead><tr><th>Hole</th><th>Area</th><th>Cupping</th><th>Avg slope</th></tr></thead>
+              <thead><tr><th>Hole</th><th>Area</th><th>Cupping</th><th>+ Marginal</th><th>Avg slope</th></tr></thead>
               <tbody>
                 {holes.filter((h) => h.green?.stats).map((h) => {
                   const g = h.green!.stats!;
@@ -441,6 +441,7 @@ export default function App() {
                       <td>{h.number}</td>
                       <td>{Math.round(g.areaSqFt).toLocaleString()}</td>
                       <td className={g.cuppingPct < 30 ? 'warn' : ''}>{Math.round(g.cuppingSqFt).toLocaleString()} ({Math.round(g.cuppingPct)}%)</td>
+                      <td>{g.marginalSqFt != null ? Math.round(g.marginalSqFt).toLocaleString() : '–'}</td>
                       <td>{g.meanSlopePct.toFixed(1)}%</td>
                     </tr>
                   );
@@ -639,6 +640,7 @@ function GreenReport({ stats: g }: { stats: GreenStats }) {
       <p style={{ margin: '6px 0' }}>
         <b>{Math.round(g.areaSqFt).toLocaleString()} sq ft</b> · cupping area{' '}
         <b>{Math.round(g.cuppingSqFt).toLocaleString()} sq ft ({Math.round(g.cuppingPct)}%)</b>
+        {g.marginalSqFt != null && <> · marginal {Math.round(g.marginalSqFt).toLocaleString()} sq ft ({Math.round(g.marginalPct)}%)</>}
       </p>
       <div className="bar">
         {g.breakdown.map((b, i) => (
@@ -656,7 +658,8 @@ function GreenReport({ stats: g }: { stats: GreenStats }) {
       </p>
       <p className="muted" style={{ margin: '4px 0' }}>
         On the map: <span style={{ color: '#22c55e' }}>■</span> hole locations ·{' '}
-        <span style={{ color: '#ef4444' }}>■</span> steeper than {g.thresholdPct.toFixed(2)}% ·{' '}
+        <span style={{ color: '#fbbf24' }}>■</span> marginal, up to {(g.thresholdPct + 0.75).toFixed(2)}% ·{' '}
+        <span style={{ color: '#ef4444' }}>■</span> steeper ·{' '}
         <span style={{ color: '#94a3b8' }}>■</span> flat but within {g.settings.edgeBufferFt} ft of the edge.
         Without the edge rule, {Math.round(g.flatSqFt).toLocaleString()} sq ft is flat enough.
       </p>

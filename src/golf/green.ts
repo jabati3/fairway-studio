@@ -24,11 +24,17 @@ export function maxCuppingSlope(stimpFt: number): number {
   return Math.min(3.5, Math.max(1.75, 5.5 - 0.27 * stimpFt));
 }
 
+/** How far above the slope limit a spot still counts as marginal, percentage points. */
+export const MARGIN_PCT = 0.75;
+
 export interface GreenStats {
   areaSqFt: number;
   /** Area of the surface flat enough and far enough from the edge for a hole, sq ft. */
   cuppingSqFt: number;
   cuppingPct: number;
+  /** Surface up to MARGIN_PCT steeper than the limit and away from the edge: usable on slower days. */
+  marginalSqFt: number;
+  marginalPct: number;
   /** Cupping area if the edge rule were ignored: a measure of slope alone. */
   flatSqFt: number;
   thresholdPct: number;
@@ -167,7 +173,7 @@ export async function analyzeGreen(
 
   const cls = new Uint8Array(w * h); // 0 outside, 1 cupping, 2 too steep, 3 near edge
   const counts = GREEN_CLASSES.map(() => 0);
-  let nIn = 0, nCup = 0, nFlat = 0, sumSlope = 0, gx = 0, gy = 0;
+  let nIn = 0, nCup = 0, nMarg = 0, nFlat = 0, sumSlope = 0, gx = 0, gy = 0;
   const slopes: number[] = [];
   let zLo = Infinity, zHi = -Infinity;
   const run = 2 * dem.cellM;
@@ -187,9 +193,12 @@ export async function analyzeGreen(
       zLo = Math.min(zLo, dem.data[k]); zHi = Math.max(zHi, dem.data[k]);
       counts[GREEN_CLASSES.findIndex((c) => s < c.max)]++;
       const flat = s <= threshold;
+      const marginal = !flat && s <= threshold + MARGIN_PCT;
       if (flat) nFlat++;
-      if (flat && distToEdge(p, poly) >= buffer) { nCup++; cls[k] = 1; }
-      else cls[k] = flat ? 3 : 2;
+      const away = distToEdge(p, poly) >= buffer;
+      if (flat && away) { nCup++; cls[k] = 1; }
+      else if (marginal && away) { nMarg++; cls[k] = 4; }
+      else cls[k] = flat || marginal ? 3 : 2;
     }
   if (!nIn) throw new Error('No LiDAR inside this outline.');
 
@@ -207,6 +216,8 @@ export async function analyzeGreen(
     areaSqFt: sqft(areaM2),
     cuppingSqFt: sqft(nCup * cellArea),
     cuppingPct: (nCup / nIn) * 100,
+    marginalSqFt: sqft(nMarg * cellArea),
+    marginalPct: (nMarg / nIn) * 100,
     flatSqFt: sqft(nFlat * cellArea),
     thresholdPct: threshold,
     meanSlopePct: sumSlope / nIn,
@@ -218,12 +229,12 @@ export async function analyzeGreen(
     cellM: dem.cellM,
   };
 
-  // Overlay image: green = cupping, orange = too steep, grey = flat but too close to the edge.
+  // Overlay image: green = cupping, amber = marginal, red = too steep, grey = too close to the edge.
   const c = document.createElement('canvas');
   c.width = w; c.height = h;
   const ctx = c.getContext('2d')!;
   const img = ctx.createImageData(w, h);
-  const colors: Record<number, number[]> = { 1: [34, 197, 94, 210], 2: [239, 68, 68, 190], 3: [203, 213, 225, 190] };
+  const colors: Record<number, number[]> = { 1: [34, 197, 94, 210], 2: [239, 68, 68, 190], 3: [203, 213, 225, 190], 4: [251, 191, 36, 210] };
   for (let k = 0; k < cls.length; k++) if (cls[k]) img.data.set(colors[cls[k]], k * 4);
   ctx.putImageData(img, 0, 0);
   const image = {
